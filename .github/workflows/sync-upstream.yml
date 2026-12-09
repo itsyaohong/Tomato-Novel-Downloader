@@ -1,0 +1,128 @@
+name: 同步上游更新
+
+"on":
+  schedule:
+    # 每天 03:00（北京时间）检查一次；GitHub cron 用 UTC，所以写前一天 19:00
+    - cron: '0 19 * * *'
+  workflow_dispatch:  # 也可以在网页 Actions 页面手动点 Run workflow
+
+permissions:
+  contents: write   # 推送合并结果
+  issues: write     # 有更新或冲突时发 issue 通知
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: zhongbai2333/Tomato-Novel-Downloader
+  UPSTREAM_BRANCH: main
+
+jobs:
+  sync:
+    # 只在自己的仓库里运行，别人再 fork 你的仓库时不会重复执行
+    if: github.repository == 'itsyaohong/Tomato-Novel-Downloader'
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # 需要完整历史才能正确合并
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 配置 git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: 拉取上游
+        run: |
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+
+      - name: 检查是否有新提交
+        id: check
+        run: |
+          behind=$(git rev-list --count "HEAD..upstream/${UPSTREAM_BRANCH}")
+          echo "behind=${behind}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### 上游同步检查"
+            echo ""
+            echo "- 上游：${UPSTREAM_REPO}（${UPSTREAM_BRANCH}）"
+            echo "- 本地落后提交数：${behind}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$behind" != "0" ]; then
+            git log --oneline --no-merges "HEAD..upstream/${UPSTREAM_BRANCH}" > /tmp/upstream-commits.txt
+            cat /tmp/upstream-commits.txt
+          fi
+
+      - name: 合并上游并推送
+        id: merge
+        if: steps.check.outputs.behind != '0'
+        run: |
+          if git merge "upstream/${UPSTREAM_BRANCH}" --no-edit; then
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+            echo "result=merged" >> "$GITHUB_OUTPUT"
+          else
+            git diff --name-only --diff-filter=U > /tmp/conflicts.txt || true
+            git merge --abort || true
+            echo "result=conflict" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 发 issue 通知
+        if: steps.check.outputs.behind != '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RESULT: ${{ steps.merge.outputs.result }}
+          BEHIND: ${{ steps.check.outputs.behind }}
+        run: |
+          if [ "$RESULT" = "merged" ]; then
+            title="上游有更新，已自动合并 ($(date -u +%Y-%m-%d))"
+          else
+            title="上游同步冲突待处理"
+          fi
+
+          # 冲突会每天重试，已有未关闭的同名 issue 时不再重复创建
+          if [ "$RESULT" = "conflict" ]; then
+            exists=$(gh issue list --state open --limit 100 --json title --jq '.[].title' | grep -Fx "$title" | wc -l)
+            if [ "$exists" != "0" ]; then
+              echo "已有未关闭的冲突 issue，跳过创建"
+              exit 0
+            fi
+          fi
+
+          {
+            echo "上游仓库 ${UPSTREAM_REPO} 有 ${BEHIND} 个新提交。"
+            echo ""
+            if [ "$RESULT" = "merged" ]; then
+              echo "**状态：已自动合并并推送到 ${GITHUB_REF_NAME}**"
+              echo ""
+              echo "本地拉一下即可："
+              echo '```'
+              echo "git pull"
+              echo '```'
+            else
+              echo "**状态：自动合并失败，存在冲突，需要你手动处理**"
+              echo ""
+              echo "冲突文件："
+              echo '```'
+              cat /tmp/conflicts.txt
+              echo '```'
+              echo ""
+              echo "本地处理步骤："
+              echo '```'
+              echo "git fetch upstream"
+              echo "git merge upstream/${UPSTREAM_BRANCH}"
+              echo "# 解决冲突后"
+              echo "git commit"
+              echo "git push"
+              echo '```'
+            fi
+            echo ""
+            echo "上游新提交："
+            echo '```'
+            cat /tmp/upstream-commits.txt
+            echo '```'
+          } > /tmp/issue-body.md
+
+          gh issue create --title "$title" --body-file /tmp/issue-body.md
